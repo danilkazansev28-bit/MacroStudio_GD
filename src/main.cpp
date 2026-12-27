@@ -557,15 +557,21 @@ class $modify(StudioGame, GJBaseGameLayer) {
         auto pl = PlayLayer::get();
         auto start = std::chrono::steady_clock::now();
         M.stepping = true;
+        int stuck = 0;                                   // вызовов подряд без нового тика
         while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(40)) {
             int before = tickOf(this);
             GJBaseGameLayer::update(1.f / 240.f);
-            M.idle = tickOf(this) == before ? M.idle + 1 : 0;
-            if (M.idle > 3000) {                         // игра не двигается: не висим вечно
-                M.simulating = false;
-                if (M.probe >= 0) M.macro = M.probeBase;
-                M.probe = -1;
-                M.probeText = "game did not start: Exit and open again";
+            if (tickOf(this) != before) {
+                stuck = 0;
+                M.idle = 0;
+            } else if (++stuck >= 8 && !M.died && !M.won) {
+                // после перезапуска уровню нужно несколько настоящих кадров на старт
+                if (++M.idle > 600) {
+                    M.simulating = false;
+                    if (M.probe >= 0) M.macro = M.probeBase;
+                    M.probe = -1;
+                    M.probeText = fmt::format("game did not start (tick {}): Exit and open again", before);
+                }
                 break;
             }
             if (!(M.died || M.won || pl->m_levelEndAnimationStarted || tickOf(pl) > 100000)) continue;
