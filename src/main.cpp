@@ -20,7 +20,7 @@ class Studio;
 struct StudioState {
     Macro macro, probeBase;
     std::vector<Macro> undo, redo;
-    std::vector<Sample> path;
+    std::vector<Sample> path, old;
     std::vector<Mover> movers;
     int held = 0, deathTick = 0, probe = -1, probeAt = 0, probePlayer = 0, probeOk = 0, probeRun = 0, openIn = 0, idle = 0;
     bool editing = false, simulating = false, playing = false, stepping = false, used = false;
@@ -79,9 +79,14 @@ static CCRect rectAt(Mover const& m, int tick) {
     return it == m.keys.begin() ? m.keys.front().second : std::prev(it)->second;
 }
 
+static std::vector<Sample>& shown() {
+    return M.simulating && M.old.size() > M.path.size() ? M.old : M.path;
+}
+
 static void startSim(PlayLayer* pl) {
     M.simulating = false;
     pl->resetLevelFromStart();
+    if (!M.path.empty()) M.old = std::move(M.path);
     M.path.clear();
     M.movers.clear();
     M.died = M.won = false;
@@ -270,9 +275,33 @@ public:
         return ccp(d.x / m_zoom, d.y / m_zoom);
     }
 
+    // сколько игрок проходит за тик в конце пути
+    float endSpeed(int p) {
+        auto& path = shown();
+        int n = static_cast<int>(path.size());
+        if (n < 12) return 1.3f;
+        float v = (path[n - 1].p[p].x - path[n - 11].p[p].x) / 10.f;
+        return v > 0.5f ? v : 1.3f;
+    }
+
+    // где стоит точка: на пути, а если путь уже кончился, то дальше по горизонтали
     CCPoint pointAt(int tick, int p) {
-        if (M.path.empty()) return ccp(-1000, -1000);
-        return M.path[std::clamp(tick, 0, static_cast<int>(M.path.size()) - 1)].p[p];
+        auto& path = shown();
+        if (path.empty()) return ccp(-1000, -1000);
+        int n = static_cast<int>(path.size());
+        if (tick < n) return path[std::max(0, tick)].p[p];
+        return path.back().p[p] + ccp((tick - n + 1) * endSpeed(p), 0);
+    }
+
+    // момент, когда игрок будет на этой горизонтали
+    int tickForX(float x) {
+        auto& path = shown();
+        if (path.empty()) return 1;
+        int p = m_player;
+        auto it = std::lower_bound(path.begin(), path.end(), x,
+            [p](Sample const& s, float v) { return s.p[p].x < v; });
+        if (it != path.end()) return std::max(1, static_cast<int>(it - path.begin()));
+        return static_cast<int>(path.size()) - 1 + static_cast<int>((x - path.back().p[p].x) / endSpeed(p));
     }
 
     int nearTick(CCPoint screen, float& distance) {
@@ -299,10 +328,11 @@ public:
             }
         }
         bool two = m_pl->m_level->m_twoPlayerMode;
-        for (int i = 2; i < static_cast<int>(M.path.size()); i += 2) {
+        auto& path = shown();
+        for (int i = 2; i < static_cast<int>(path.size()); i += 2) {
             for (int p = 0; p < 2; p++) {
-                if (p == 1 && !M.path[i].dual) continue;
-                auto a = M.path[i - 2].p[p], b = M.path[i].p[p];
+                if (p == 1 && !path[i].dual) continue;
+                auto a = path[i - 2].p[p], b = path[i].p[p];
                 if (ccpDistance(a, b) > 120) continue;
                 bool pressed = heldAt(two ? p : 0, i);
                 auto color = p ? ccc4f(1, 0.55f, 0.1f, 1) : ccc4f(1, 0.95f, 0.2f, 1);
@@ -313,8 +343,6 @@ public:
         for (int p = 0; p < 2; p++) {
             for (int i = 0; i < static_cast<int>(M.macro.t[p].size()); i++) {
                 CCPoint at = pointAt(M.macro.t[p][i], p);
-                if (i == m_drag && p == m_player)        // превью: едет по направлению полёта
-                    at = m_base + ccp(m_vel.x * (m_to - m_from), m_vel.y * (m_to - m_from));
                 bool selected = i == m_sel && p == m_player;
                 m_draw->drawDot(at, (selected ? 6.f : 4.f) * w, i % 2 ? ccc4f(0.2f, 1, 0.45f, 1) : ccc4f(1, 1, 1, 1));
                 if (selected) circle(m_draw, at, 10.f * w, ccc4f(1, 1, 1, 1), 0.7f * w);
@@ -343,7 +371,7 @@ public:
             : M.simulating ? fmt::format("calculating {:.0f}%", m_pl->getCurrentPercent())
             : !M.probeText.empty() ? M.probeText
             : M.won ? std::string("COMPLETE") : M.died ? std::string("dies at X") : std::string();
-        if (text.empty()) text = "click = point | drag point = timing | drag = camera";
+        if (text.empty()) text = "click = press (white), next click = release (green)";
         m_status->setString(text.c_str());
         m_status->setColor(M.won ? ccc3(90, 255, 130) : M.died && !M.simulating ? ccc3(255, 110, 120) : ccc3(255, 255, 255));
     }
@@ -382,33 +410,42 @@ public:
         m_down = m_last = touch->getLocation();
         m_moved = false;
         m_drag = -1;
-        if (M.simulating) return true;
+        if (M.probe >= 0) return true;
         auto& t = M.macro.t[m_player];
+        float best = 9.f;                            // хватаем точку только если попали в неё
         for (int i = 0; i < static_cast<int>(t.size()); i++) {
-            if (ccpDistance(m_down, toScreen(pointAt(t[i], m_player))) > 10) continue;
-            m_drag = m_sel = i;
-            m_from = m_to = t[i];
-            m_base = pointAt(t[i], m_player);
-            auto before = pointAt(t[i] - 3, m_player);
-            m_vel = ccp((m_base.x - before.x) / 3, (m_base.y - before.y) / 3);
-            if (m_vel.x * m_vel.x + m_vel.y * m_vel.y < 0.2f) m_vel = ccp(1.3f, 0);
-            break;
+            float d = ccpDistance(m_down, toScreen(pointAt(t[i], m_player)));
+            if (d < best) { best = d; m_drag = i; }
         }
+        if (m_drag < 0) return true;
+        m_sel = m_drag;
+        m_from = t[m_drag];
+        m_base = pointAt(m_from, m_player);
+        auto before = pointAt(m_from - 3, m_player);
+        m_vel = ccp((m_base.x - before.x) / 3, (m_base.y - before.y) / 3);
         redraw();
         return true;
     }
 
     void ccTouchMoved(CCTouch* touch, CCEvent*) override {
         auto at = touch->getLocation();
-        if (ccpDistance(at, m_down) > 4) m_moved = true;
-        if (m_drag >= 0) {
-            // вверх-вниз и вбок: проекция на направление полёта
-            auto d = toWorld(at) - toWorld(m_down);
+        if (ccpDistance(at, m_down) > 8) m_moved = true;
+        if (m_drag >= 0 && m_moved) {
+            auto& path = shown();
             auto& t = M.macro.t[m_player];
+            auto w = toWorld(at);
+            int tick = tickForX(w.x);
+            // волну и корабль можно тащить и вверх-вниз: вдоль направления полёта
+            if (m_from < static_cast<int>(path.size()) && path[m_from].fly[m_player]) {
+                auto d = w - toWorld(m_down);
+                float len = m_vel.x * m_vel.x + m_vel.y * m_vel.y;
+                if (len > 0.2f) tick = m_from + static_cast<int>((d.x * m_vel.x + d.y * m_vel.y) / len);
+            }
             int lo = m_drag ? t[m_drag - 1] + 1 : 1;
             int hi = m_drag + 1 < static_cast<int>(t.size()) ? t[m_drag + 1] - 1 : 1000000;
-            int tick = m_from + static_cast<int>((d.x * m_vel.x + d.y * m_vel.y) / (m_vel.x * m_vel.x + m_vel.y * m_vel.y));
+            if (m_to != tick) M.probeText.clear();
             m_to = std::clamp(tick, lo, std::max(lo, hi));
+            t[m_drag] = m_to;
             redraw();
         } else if (m_moved) {
             m_cam = m_cam - ccp((at.x - m_last.x) / m_zoom, (at.y - m_last.y) / m_zoom);
@@ -427,40 +464,32 @@ public:
         m_scrub = -1;
         saveMacro(m_pl);
         startSim(m_pl);
+        redraw();
     }
 
+    // один клик = одна точка ровно там, куда нажал по горизонтали
     void addPoint(CCPoint screen) {
-        if (M.path.empty()) return;
-        float distance;
-        int tick = nearTick(screen, distance);
-        if (distance > 20) {                         // мимо линии: берём момент по горизонтали
-            float x = toWorld(screen).x;
-            auto it = std::lower_bound(M.path.begin(), M.path.end(), x,
-                [this](Sample const& s, float v) { return s.p[m_player].x < v; });
-            tick = static_cast<int>(it - M.path.begin());
-            if (it == M.path.end()) tick += static_cast<int>((x - M.path.back().p[m_player].x) / 1.3f);
-        }
-        tick = std::max(1, tick);
-        bool fly = M.path[std::min(tick, static_cast<int>(M.path.size()) - 1)].fly[m_player];
+        if (shown().empty()) return;
+        int tick = tickForX(toWorld(screen).x);
         auto& t = M.macro.t[m_player];
+        while (std::find(t.begin(), t.end(), tick) != t.end()) tick++;
         remember();
-        bool last = t.empty() || tick > t.back();
         t.push_back(tick);
-        // волна и корабль в конце: одна точка-поворот; иначе нажатие с отпусканием
-        if (!(fly && last)) t.push_back(tick + (fly ? 12 : 24));
         std::sort(t.begin(), t.end());
         m_sel = static_cast<int>(std::find(t.begin(), t.end(), tick) - t.begin());
         resim();
     }
 
     void ccTouchEnded(CCTouch* touch, CCEvent*) override {
-        if (M.simulating) return;
+        if (M.probe >= 0) return;
         if (m_drag >= 0) {
             int i = m_drag;
             m_drag = -1;
-            if (m_to == m_from) return redraw();
-            remember();
-            M.macro.t[m_player][i] = m_to;
+            if (!m_moved || M.macro.t[m_player][i] == m_from) return redraw();
+            int to = M.macro.t[m_player][i];
+            M.macro.t[m_player][i] = m_from;
+            remember();                              // чтобы Undo вернул старое место
+            M.macro.t[m_player][i] = to;
             return resim();
         }
         if (!m_moved) addPoint(touch->getLocation());
@@ -471,7 +500,7 @@ public:
         if (id == 9) return leave(false);
         if (id == 7 || id == 8) { m_zoom = std::clamp(m_zoom * (id == 8 ? 1.3f : 0.77f), 0.25f, 5.f); return redraw(); }
         if (id == 5) { m_boxes->setVisible(!m_boxes->isVisible()); return redraw(); }
-        if (M.simulating) return;
+        if (M.probe >= 0) return;
         auto& t = M.macro.t[m_player];
         bool valid = m_sel >= 0 && m_sel < static_cast<int>(t.size());
         if (id == 0) return leave(true);
@@ -484,9 +513,10 @@ public:
             m_sel = -1;
             return resim();
         }
-        if (id == 3 && valid) {                     // убираем пару, чтобы дальше ничего не перевернулось
+        if (id == 3 && valid) {                     // убираем нажатие вместе с отпусканием
             remember();
-            t.erase(t.begin() + m_sel, t.begin() + std::min<int>(m_sel + 2, t.size()));
+            int first = m_sel - m_sel % 2;
+            t.erase(t.begin() + first, t.begin() + std::min<int>(first + 2, t.size()));
             m_sel = -1;
             return resim();
         }
