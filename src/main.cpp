@@ -206,6 +206,7 @@ public:
                 m_sprites[obj] = sprite;
             }
             if (obj->m_groupCount <= 0) hitbox(m_boxes, obj, 0.4f);
+        }
         m_boxes->drawSegment({-300, 90}, {maxX + 600, 90}, 1.f, ccc4f(0.5f, 0.4f, 1, 1));
     }
 
@@ -562,6 +563,7 @@ class $modify(StudioGame, GJBaseGameLayer) {
             M.idle = tickOf(this) == before ? M.idle + 1 : 0;
             if (M.idle > 3000) {                         // игра не двигается: не висим вечно
                 M.simulating = false;
+                if (M.probe >= 0) M.macro = M.probeBase;
                 M.probe = -1;
                 M.probeText = "game did not start: Exit and open again";
                 break;
