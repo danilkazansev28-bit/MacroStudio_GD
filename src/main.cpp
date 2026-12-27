@@ -22,7 +22,7 @@ struct StudioState {
     std::vector<Macro> undo, redo;
     std::vector<Sample> path;
     std::vector<Mover> movers;
-    int held = 0, deathTick = 0, probe = -1, probeAt = 0, probePlayer = 0, probeOk = 0, probeRun = 0, openIn = 0;
+    int held = 0, deathTick = 0, probe = -1, probeAt = 0, probePlayer = 0, probeOk = 0, probeRun = 0, openIn = 0, idle = 0;
     bool editing = false, simulating = false, playing = false, stepping = false, used = false;
     bool injecting = false, died = false, won = false, fromEditor = false;
     CCPoint deathPos;
@@ -86,6 +86,7 @@ static void startSim(PlayLayer* pl) {
     M.movers.clear();
     M.died = M.won = false;
     M.killer = nullptr;
+    M.idle = 0;
     for (auto obj : CCArrayExt<GameObject*>(pl->m_objects))
         if (obj->m_groupCount > 0) M.movers.push_back({obj, {{0, rectNow(obj)}}});
     M.simulating = true;
@@ -146,7 +147,7 @@ public:
         buildLevel();
 
         panel(size.height - 20, 36, size.width - 12);
-        panel(22, 40, size.width - 12);
+        panel(30, 40, size.width - 12);
         auto title = CCLabelBMFont::create("MACRO STUDIO", "goldFont.fnt");
         title->setScale(0.55f);
         title->setAnchorPoint({0.f, 0.5f});
@@ -172,7 +173,7 @@ public:
             sprite->setScale(0.6f);
             auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(Studio::onButton));
             button->setTag(i);
-            button->setPosition({size.width * (i + 0.5f) / count, 22.f});
+            button->setPosition({size.width * (i + 0.5f) / count, 30.f});
             menu->addChild(button);
         }
         this->addChild(menu, 4);
@@ -190,30 +191,21 @@ public:
             if (obj == m_pl->m_anticheatSpike || type == GameObjectType::Decoration ||
                 type == GameObjectType::Modifier || type == GameObjectType::Special ||
                 type == GameObjectType::EnterEffectObject) continue;
-            bool solid = type == GameObjectType::Solid || type == GameObjectType::Slope ||
-                         type == GameObjectType::Breakable;
-            bool hazard = type == GameObjectType::Hazard || type == GameObjectType::AnimatedHazard;
             maxX = std::max(maxX, obj->getPositionX());
 
             if (auto frame = obj->displayFrame()) {
                 auto sprite = CCSprite::createWithSpriteFrame(frame);
                 sprite->setPosition(obj->getPosition());
-                sprite->setRotation(obj->getRotation());
-                sprite->setScaleX(obj->getScaleX());
-                sprite->setScaleY(obj->getScaleY());
-                sprite->setFlipX(obj->isFlipX());
-                sprite->setFlipY(obj->isFlipY());
-                sprite->setColor(solid ? ccc3(170, 120, 255) : hazard ? ccc3(255, 110, 130) : ccc3(255, 255, 255));
+                sprite->setRotationX(obj->getRotationX());
+                sprite->setRotationY(obj->getRotationY());
+                sprite->setScaleX(std::abs(obj->getScaleX()));
+                sprite->setScaleY(std::abs(obj->getScaleY()));
+                sprite->setFlipX(obj->m_isFlipX);
+                sprite->setFlipY(obj->m_isFlipY);
                 m_world->addChild(sprite, 1);
                 m_sprites[obj] = sprite;
             }
-            auto color = solid ? ccc4f(0.65f, 0.35f, 1, 0.8f) : hazard ? ccc4f(1, 0.3f, 0.4f, 0.9f)
-                                                                       : ccc4f(0.2f, 0.9f, 1, 0.7f);
-            if (obj->m_objectRadius > 0.f) circle(m_boxes, obj->getPosition(), obj->m_objectRadius * obj->getScale(), color, 0.4f);
-            else if (obj->m_groupCount <= 0) rect(m_boxes, obj->getObjectRect(), color, 0.4f);
-        }
-        for (float x = 0; x < maxX + 600; x += 90)
-            m_boxes->drawSegment({x, 90}, {x, 900}, 0.25f, ccc4f(1, 1, 1, 0.05f));
+            if (obj->m_groupCount <= 0) hitbox(m_boxes, obj, 0.4f);
         m_boxes->drawSegment({-300, 90}, {maxX + 600, 90}, 1.f, ccc4f(0.5f, 0.4f, 1, 1));
     }
 
@@ -231,6 +223,34 @@ public:
             float a = i * 0.3927f, b = (i + 1) * 0.3927f;
             node->drawSegment(at + ccp(std::cos(a) * r, std::sin(a) * r),
                               at + ccp(std::cos(b) * r, std::sin(b) * r), w, c);
+        }
+    }
+
+    // та же форма, что у игры: круг, треугольник склона, повёрнутый прямоугольник или обычный
+    static void hitbox(CCDrawNode* node, GameObject* obj, float w) {
+        auto type = obj->m_objectType;
+        auto color = type == GameObjectType::Hazard || type == GameObjectType::AnimatedHazard ? ccc4f(1, 0.1f, 0.15f, 1)
+            : type == GameObjectType::Solid || type == GameObjectType::Slope || type == GameObjectType::Breakable
+                ? ccc4f(0.15f, 0.35f, 1, 1) : ccc4f(0.15f, 1, 0.25f, 1);
+        float angle = std::fmod(std::abs(obj->getRotation()), 90.f);
+        if (obj->m_objectRadius > 0.f) {
+            circle(node, obj->getPosition(), obj->m_objectRadius * std::abs(obj->getScale()), color, w);
+        } else if (type == GameObjectType::Slope) {
+            auto size = obj->getContentSize();
+            float hw = size.width * std::abs(obj->getScaleX()) / 2, hh = size.height * std::abs(obj->getScaleY()) / 2;
+            CCPoint v[3] = {{-hw, -hh}, {hw, -hh}, {hw, hh}};
+            float a = -obj->getRotation() * 0.0174533f;
+            for (auto& p : v) {
+                float x = obj->m_isFlipX ? -p.x : p.x, y = obj->m_isFlipY ? -p.y : p.y;
+                p = obj->getPosition() + ccp(x * std::cos(a) - y * std::sin(a), x * std::sin(a) + y * std::cos(a));
+            }
+            for (int i = 0; i < 3; i++) node->drawSegment(v[i], v[(i + 1) % 3], w, color);
+        } else if (angle > 0.5f && angle < 89.5f && obj->getOrientedBox()) {
+            obj->updateOrientedBox();
+            auto box = obj->getOrientedBox();
+            for (int i = 0; i < 4; i++) node->drawSegment(box->m_corners[i], box->m_corners[(i + 1) % 4], w, color);
+        } else {
+            rect(node, obj->getObjectRect(), color, w);
         }
     }
 
@@ -268,6 +288,15 @@ public:
         m_draw->clear();
         camera();
         float w = 1.f / m_zoom;
+        if (m_boxes->isVisible()) {
+            for (auto& mover : M.movers) {
+                if (!m_sprites.count(mover.obj)) continue;
+                auto base = mover.keys.front().second;
+                auto now = m_scrub >= 0 ? rectAt(mover, m_scrub) : base;
+                if (now.equals(base)) hitbox(m_draw, mover.obj, 0.4f);
+                else if (now.size.width > 0) rect(m_draw, now, ccc4f(0.15f, 1, 0.25f, 1), 0.4f);
+            }
+        }
         bool two = m_pl->m_level->m_twoPlayerMode;
         for (int i = 2; i < static_cast<int>(M.path.size()); i += 2) {
             for (int p = 0; p < 2; p++) {
@@ -276,7 +305,7 @@ public:
                 if (ccpDistance(a, b) > 120) continue;
                 bool pressed = heldAt(two ? p : 0, i);
                 auto color = p ? ccc4f(1, 0.55f, 0.1f, 1) : ccc4f(1, 0.95f, 0.2f, 1);
-                if (pressed) m_draw->drawSegment(a, b, 4.f * w, ccc4f(1, 0.8f, 0, 0.25f));
+                if (pressed) m_draw->drawSegment(a, b, 4.f * w, ccc4f(0.25f, 0.2f, 0, 0.25f));
                 m_draw->drawSegment(a, b, (pressed ? 1.5f : 0.8f) * w, color);
             }
         }
@@ -310,7 +339,7 @@ public:
 
     void status() {
         std::string text = M.probe >= 0 ? fmt::format("testing {}/25", M.probe + 1)
-            : M.simulating ? std::string("calculating...")
+            : M.simulating ? fmt::format("calculating {:.0f}%", m_pl->getCurrentPercent())
             : !M.probeText.empty() ? M.probeText
             : M.won ? std::string("COMPLETE") : M.died ? std::string("dies at X") : std::string();
         if (text.empty()) text = "click = point | drag point = timing | drag = camera";
@@ -440,7 +469,7 @@ public:
         int id = static_cast<CCNode*>(sender)->getTag();
         if (id == 9) return leave(false);
         if (id == 7 || id == 8) { m_zoom = std::clamp(m_zoom * (id == 8 ? 1.3f : 0.77f), 0.25f, 5.f); return redraw(); }
-        if (id == 5) return m_boxes->setVisible(!m_boxes->isVisible());
+        if (id == 5) { m_boxes->setVisible(!m_boxes->isVisible()); return redraw(); }
         if (M.simulating) return;
         auto& t = M.macro.t[m_player];
         bool valid = m_sel >= 0 && m_sel < static_cast<int>(t.size());
@@ -515,7 +544,10 @@ class $modify(StudioGame, GJBaseGameLayer) {
     void update(float dt) {
         if (M.openIn > 0 && isPlay(this)) {
             GJBaseGameLayer::update(dt);
-            if (--M.openIn == 0) openStudio(PlayLayer::get());
+            if (tickOf(this) > 2) {                      // ждём настоящего старта уровня
+                M.openIn = 0;
+                openStudio(PlayLayer::get());
+            }
             return;
         }
         if (!M.editing || M.stepping || !isPlay(this)) return GJBaseGameLayer::update(dt);
@@ -525,7 +557,15 @@ class $modify(StudioGame, GJBaseGameLayer) {
         auto start = std::chrono::steady_clock::now();
         M.stepping = true;
         while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(40)) {
+            int before = tickOf(this);
             GJBaseGameLayer::update(1.f / 240.f);
+            M.idle = tickOf(this) == before ? M.idle + 1 : 0;
+            if (M.idle > 3000) {                         // игра не двигается: не висим вечно
+                M.simulating = false;
+                M.probe = -1;
+                M.probeText = "game did not start: Exit and open again";
+                break;
+            }
             if (!(M.died || M.won || pl->m_levelEndAnimationStarted || tickOf(pl) > 100000)) continue;
             if (pl->m_levelEndAnimationStarted) M.won = true;
             M.simulating = false;
@@ -600,7 +640,6 @@ class $modify(StudioPlay, PlayLayer) {
 
     void resetLevel() {
         if (M.used) {                       // отменяем отложенный экран завершения
-            this->stopAllActions();
             m_player1->stopAllActions();
             m_player2->stopAllActions();
         }
@@ -665,7 +704,7 @@ class $modify(StudioButton, EditorUI) {
         if (!editor) return;
         EditorPauseLayer::create(editor)->saveLevel();
         M.fromEditor = true;
-        M.openIn = 10;
+        M.openIn = 1;
         CCDirector::get()->replaceScene(PlayLayer::scene(editor->m_level, false));
     }
 };
