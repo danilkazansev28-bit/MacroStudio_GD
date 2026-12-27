@@ -1,65 +1,54 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
-#include <Geode/modify/PauseLayer.hpp>
+#include <Geode/modify/EditorUI.hpp>
 #include <Geode/utils/file.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <sstream>
 #include <unordered_map>
-#include <set>
 
 using namespace geode::prelude;
 
-struct Press { int start, end, player; };            // нажатие в тиках
-struct Macro { std::vector<Press> presses; std::vector<CCPoint> route[2]; };   // route: ломаная, по которой лететь
-struct Sample { CCPoint p[2]; CCRect hit[2]; bool dual; };
-// объект с группой: запоминаем, где он был в каждый момент (move, toggle и т.п.)
+// макрос: для каждого игрока тики, на которых кнопка переключается (нажал / отпустил)
+struct Macro { std::vector<int> t[2]; };
+struct Sample { CCPoint p[2]; CCRect hit[2]; bool dual; bool fly[2]; };
 struct Mover { GameObject* obj; std::vector<std::pair<int, CCRect>> keys; };
 
-class MacroEditor;
-
-struct EdState {
-    Macro macro;
-    std::vector<Macro> undo;
-    std::vector<Sample> path;          // где был игрок на каждом тике
-    std::vector<uint8_t> inputs;       // какие кнопки были зажаты
-    float lastY[2] = {0.f, 0.f};
-    int held = 0;
-    bool editing = false, simulating = false, playing = false, stepping = false;
-    bool injecting = false, died = false, won = false, used = false;
-    CCPoint deathPos;
-    int deathTick = 0;
+class Studio;
+struct StudioState {
+    Macro macro, probeBase;
+    std::vector<Macro> undo, redo;
+    std::vector<Sample> path;
     std::vector<Mover> movers;
-    std::unordered_map<GameObject*, size_t> moverOf;
-    std::set<int> bad[2];              // отрезки линии, по которым пролететь не вышло
-    int probe = -1, probeIndex = 0;    // проверка окна тайминга
-    Press probeBase = {0, 0, 0};
-    std::vector<bool> probeAlive;
+    int held = 0, deathTick = 0, probe = -1, probeAt = 0, probePlayer = 0, probeOk = 0, probeRun = 0, openIn = 0;
+    bool editing = false, simulating = false, playing = false, stepping = false, used = false;
+    bool injecting = false, died = false, won = false, fromEditor = false;
+    CCPoint deathPos;
+    GameObject* killer = nullptr;
     std::string probeText;
-    MacroEditor* editor = nullptr;
+    Studio* ui = nullptr;
 } M;
 
-static int tickOf(GJBaseGameLayer* layer) {
-    return static_cast<int>(layer->m_gameState.m_currentProgress);
-}
+static int tickOf(GJBaseGameLayer* l) { return static_cast<int>(l->m_gameState.m_currentProgress); }
+static bool isPlay(GJBaseGameLayer* l) { return static_cast<GJBaseGameLayer*>(PlayLayer::get()) == l; }
 
-static bool isPlay(GJBaseGameLayer* layer) {
-    return static_cast<GJBaseGameLayer*>(PlayLayer::get()) == layer;
+static bool heldAt(int p, int tick) {
+    auto& t = M.macro.t[p];
+    return (std::upper_bound(t.begin(), t.end(), tick) - t.begin()) & 1;
 }
 
 static auto macroPath(PlayLayer* pl) {
-    return Mod::get()->getSaveDir() / (std::string(pl->m_level->m_levelName) + ".studio");
+    return Mod::get()->getSaveDir() / (std::string(pl->m_level->m_levelName) + ".studio2");
 }
 
 static void saveMacro(PlayLayer* pl) {
     std::ostringstream out;
-    out << M.macro.presses.size() << '\n';
-    for (auto& p : M.macro.presses) out << p.start << ' ' << p.end << ' ' << p.player << '\n';
-    for (auto& route : M.macro.route) {
-        out << route.size() << '\n';
-        for (auto& v : route) out << v.x << ' ' << v.y << '\n';
+    for (auto& t : M.macro.t) {
+        out << t.size() << '\n';
+        for (int v : t) out << v << ' ';
+        out << '\n';
     }
     if (!geode::utils::file::writeString(macroPath(pl), out.str()))
         geode::log::warn("could not save the macro");
@@ -68,19 +57,15 @@ static void saveMacro(PlayLayer* pl) {
 static void loadMacro(PlayLayer* pl) {
     M.macro = {};
     M.undo.clear();
-    M.probeText.clear();
+    M.redo.clear();
     auto result = geode::utils::file::readString(macroPath(pl));
     if (!result) return;
     std::istringstream in(std::move(result).unwrap());
-    size_t n = 0;
-    if (!(in >> n)) return;
-    M.macro.presses.resize(n);
-    for (auto& p : M.macro.presses) in >> p.start >> p.end >> p.player;
-    for (auto& route : M.macro.route) {
-        size_t m = 0;
-        if (!(in >> m)) return;
-        route.resize(m);
-        for (auto& v : route) in >> v.x >> v.y;
+    for (auto& t : M.macro.t) {
+        size_t n = 0;
+        if (!(in >> n)) return;
+        t.resize(n);
+        for (int& v : t) in >> v;
     }
 }
 
@@ -94,66 +79,42 @@ static CCRect rectAt(Mover const& m, int tick) {
     return it == m.keys.begin() ? m.keys.front().second : std::prev(it)->second;
 }
 
-// прогоняет макрос в настоящей игре и записывает путь
 static void startSim(PlayLayer* pl) {
     M.simulating = false;
     pl->resetLevelFromStart();
     M.path.clear();
-    M.inputs.clear();
-    M.died = M.won = false;
-    M.bad[0].clear();
-    M.bad[1].clear();
     M.movers.clear();
-    M.moverOf.clear();
-    for (auto obj : CCArrayExt<GameObject*>(pl->m_objects)) {
-        if (obj->m_groupCount <= 0) continue;
-        M.moverOf[obj] = M.movers.size();
-        M.movers.push_back({obj, {{0, rectNow(obj)}}});
-    }
-    M.lastY[0] = pl->m_player1->getPositionY();
-    M.lastY[1] = pl->m_player2->getPositionY();
+    M.died = M.won = false;
+    M.killer = nullptr;
+    for (auto obj : CCArrayExt<GameObject*>(pl->m_objects))
+        if (obj->m_groupCount > 0) M.movers.push_back({obj, {{0, rectNow(obj)}}});
     M.simulating = true;
 }
 
-// варианты сдвига нажатия: от -12 до +12 тиков
-static void finishSim(PlayLayer* pl) {
-    M.simulating = false;
-    if (M.probe >= 0 && M.probeIndex < static_cast<int>(M.macro.presses.size())) {
-        M.probeAlive.push_back(!M.died || M.deathTick >= M.probeBase.end + 200);
-        auto& press = M.macro.presses[M.probeIndex];
-        if (++M.probe < 25) {
-            int shift = M.probe - 12;
-            press.start = std::max(1, M.probeBase.start + shift);
-            press.end = std::max(press.start + 2, M.probeBase.end + shift);
-            return startSim(pl);
-        }
-        press = M.probeBase;
-        M.probe = -1;
-        int count = 0, run = 0;
-        for (bool alive : M.probeAlive) {
-            run = alive ? run + 1 : 0;
-            count = std::max(count, run);
-        }
-        M.probeText = count == 0 ? "window: NONE (impossible)" :
-            fmt::format("window: {}{} ticks = {:.1f} ms", count, count == 25 ? "+" : "", count * 1000.f / 240.f);
-        return startSim(pl);
-    }
-    pl->resetLevelFromStart();
+// проверка тайминга: сдвигаем выбранную точку на -12..+12 тиков
+static void probeApply() {
+    M.macro = M.probeBase;
+    auto& t = M.macro.t[M.probePlayer];
+    int shift = M.probe - 12;
+    t[M.probeAt] = std::max(1, t[M.probeAt] + shift);
+    std::sort(t.begin(), t.end());
 }
 
-class MacroEditor : public CCLayerColor {
+class Studio : public CCLayer {
 public:
     PlayLayer* m_pl = nullptr;
+    CCNode* m_world = nullptr;              // всё в координатах уровня, двигаем как камеру
+    CCDrawNode* m_boxes = nullptr;
     CCDrawNode* m_draw = nullptr;
-    CCLabelBMFont* m_info = nullptr;
-    CCPoint m_cam, m_down, m_last;
-    float m_zoom = 1.2f;
-    int m_scrub = -1, m_point = -1;     // тик под мышкой и выбранная точка линии
-    int m_drag = -1, m_selected = -1, m_player = 0;
-    bool m_dragEnd = false, m_moved = false, m_lineMode = false;
+    CCLabelBMFont* m_status = nullptr;
+    std::unordered_map<GameObject*, CCSprite*> m_sprites;
+    CCPoint m_cam, m_down, m_last, m_base, m_vel;
+    float m_zoom = 1.2f, m_time = 0.f;
+    int m_player = 0, m_sel = -1, m_drag = -1, m_from = 0, m_to = 0, m_scrub = -1;
+    bool m_moved = false;
 
-    static MacroEditor* create(PlayLayer* pl) {
-        auto ret = new MacroEditor();
+    static Studio* create(PlayLayer* pl) {
+        auto ret = new Studio();
         if (ret->setup(pl)) {
             ret->autorelease();
             return ret;
@@ -162,194 +123,229 @@ public:
         return nullptr;
     }
 
+    void panel(float y, float height, float width) {
+        auto bg = CCScale9Sprite::create("square02_001.png");
+        bg->setContentSize({width, height});
+        bg->setPosition({CCDirector::get()->getWinSize().width / 2, y});
+        bg->setOpacity(150);
+        this->addChild(bg, 2);
+    }
+
     bool setup(PlayLayer* pl) {
-        if (!CCLayerColor::initWithColor({0, 0, 0, 255})) return false;
+        if (!CCLayer::init()) return false;
         m_pl = pl;
         auto size = CCDirector::get()->getWinSize();
+        this->addChild(CCLayerGradient::create({28, 18, 56, 255}, {5, 5, 14, 255}));
+
+        m_world = CCNode::create();
+        this->addChild(m_world, 1);
+        m_boxes = CCDrawNode::create();
+        m_world->addChild(m_boxes, 2);
         m_draw = CCDrawNode::create();
-        this->addChild(m_draw);
-        m_info = CCLabelBMFont::create("", "bigFont.fnt");
-        m_info->setScale(0.3f);
-        m_info->setPosition({size.width / 2, size.height - 12});
-        this->addChild(m_info);
+        m_world->addChild(m_draw, 3);
+        buildLevel();
+
+        panel(size.height - 20, 36, size.width - 12);
+        panel(22, 40, size.width - 12);
+        auto title = CCLabelBMFont::create("MACRO STUDIO", "goldFont.fnt");
+        title->setScale(0.55f);
+        title->setAnchorPoint({0.f, 0.5f});
+        title->setPosition({18.f, size.height - 20});
+        this->addChild(title, 3);
+        m_status = CCLabelBMFont::create("", "bigFont.fnt");
+        m_status->setScale(0.3f);
+        m_status->setAnchorPoint({1.f, 0.5f});
+        m_status->setPosition({size.width - 18, size.height - 20});
+        this->addChild(m_status, 3);
 
         auto menu = CCMenu::create();
         menu->setPosition({0, 0});
         menu->setTouchPriority(-501);
-        char const* names[] = {"+", "-", "Undo", "Delete", "Re-press", "Line", "P1/P2", "Window", "Play", "Close"};
-        for (int i = 0; i < 10; i++) {
-            auto sprite = ButtonSprite::create(names[i]);
-            sprite->setScale(0.42f);
-            auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(MacroEditor::onButton));
+        std::pair<char const*, char const*> buttons[] = {
+            {"Play", "GJ_button_01.png"}, {"Undo", "GJ_button_04.png"}, {"Redo", "GJ_button_04.png"},
+            {"Delete", "GJ_button_06.png"}, {"Timing", "GJ_button_02.png"}, {"Hitbox", "GJ_button_05.png"},
+            {"To X", "GJ_button_05.png"}, {"-", "GJ_button_04.png"}, {"+", "GJ_button_04.png"},
+            {"Exit", "GJ_button_06.png"}, {"P1/P2", "GJ_button_03.png"}};
+        int count = pl->m_level->m_twoPlayerMode ? 11 : 10;
+        for (int i = 0; i < count; i++) {
+            auto sprite = ButtonSprite::create(buttons[i].first, "bigFont.fnt", buttons[i].second, 0.7f);
+            sprite->setScale(0.6f);
+            auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(Studio::onButton));
             button->setTag(i);
-            button->setPosition({size.width * (i + 0.5f) / 10.f, 18.f});
+            button->setPosition({size.width * (i + 0.5f) / count, 22.f});
             menu->addChild(button);
         }
-        this->addChild(menu);
+        this->addChild(menu, 4);
         this->setTouchEnabled(true);
         this->setKeypadEnabled(true);
         this->scheduleUpdate();
         return true;
     }
 
-    void registerWithTouchDispatcher() override {
-        CCDirector::get()->getTouchDispatcher()->addTargetedDelegate(this, -500, true);
-    }
-
-    CCPoint toScreen(CCPoint w) {
-        auto size = CCDirector::get()->getWinSize();
-        return ccp((w.x - m_cam.x) * m_zoom + size.width / 2, (w.y - m_cam.y) * m_zoom + size.height / 2);
-    }
-
-    CCPoint toWorld(CCPoint s) {
-        auto size = CCDirector::get()->getWinSize();
-        return ccp((s.x - size.width / 2) / m_zoom + m_cam.x, (s.y - size.height / 2) / m_zoom + m_cam.y);
-    }
-
-    void line(CCPoint a, CCPoint b, ccColor4F color, float width = 0.5f) {
-        m_draw->drawSegment(a, b, width, color);
-    }
-
-    void rectLines(CCPoint lo, CCPoint hi, ccColor4F color) {
-        line(lo, ccp(hi.x, lo.y), color);
-        line(ccp(hi.x, lo.y), hi, color);
-        line(hi, ccp(lo.x, hi.y), color);
-        line(ccp(lo.x, hi.y), lo, color);
-    }
-
-    void handle(CCPoint c, float r, ccColor4F color) {
-        rectLines(c - ccp(r, r), c + ccp(r, r), color);
-    }
-
-    CCPoint pointAt(int tick, int player) {
-        if (M.path.empty()) return ccp(-1000, -1000);
-        int i = std::clamp(tick, 0, static_cast<int>(M.path.size()) - 1);
-        return toScreen(M.path[i].p[player]);
-    }
-
-    // ближайшая точка траектории к мышке
-    int nearestTick(CCPoint at, int player, float& distance) {
-        int best = -1;
-        distance = 1e9f;
-        for (int i = 0; i < static_cast<int>(M.path.size()); i++) {
-            float d = ccpDistance(at, toScreen(M.path[i].p[player]));
-            if (d < distance) { distance = d; best = i; }
-        }
-        return best;
-    }
-
-    // наводишь мышку на траекторию: виден уровень и хитбокс в этот момент
-    void update(float) override {
-        if (M.simulating || m_drag >= 0) return;
-        float distance;
-        int tick = nearestTick(geode::cocos::getMousePos(), m_player, distance);
-        if (distance > 25) tick = -1;
-        if (tick == m_scrub) return;
-        m_scrub = tick;
-        redraw();
-    }
-
-    // тик, на котором игрок доберётся до этого места по горизонтали
-    int tickAtX(float x) {
-        auto it = std::lower_bound(M.path.begin(), M.path.end(), x,
-            [](Sample const& s, float v) { return s.p[0].x < v; });
-        return static_cast<int>(it - M.path.begin());
-    }
-
-    void redraw() {
-        m_draw->clear();
-        auto size = CCDirector::get()->getWinSize();
-
-        // хитбоксы уровня
+    // настоящие спрайты объектов + тонкие хитбоксы
+    void buildLevel() {
+        float maxX = 600.f;
         for (auto obj : CCArrayExt<GameObject*>(m_pl->m_objects)) {
             auto type = obj->m_objectType;
             if (obj == m_pl->m_anticheatSpike || type == GameObjectType::Decoration ||
                 type == GameObjectType::Modifier || type == GameObjectType::Special ||
                 type == GameObjectType::EnterEffectObject) continue;
-            CCRect rect = obj->getObjectRect();
-            bool moved = false;
-            auto found = M.moverOf.find(obj);
-            if (found != M.moverOf.end()) {          // показываем уже сдвинутым
-                auto& mover = M.movers[found->second];
-                int tick = m_scrub >= 0 ? m_scrub : tickAtX(rect.getMidX());
-                auto base = mover.keys.front().second;
-                rect = rectAt(mover, tick);
-                moved = !rect.equals(base);
-                if (moved && base.size.width > 0)   // тусклый след старого места
-                    rectLines(toScreen(base.origin),
-                        toScreen(ccp(base.getMaxX(), base.getMaxY())), ccc4f(0.3f, 0.3f, 0.3f, 1.f));
-                if (rect.size.width <= 0) continue;   // выключен toggle триггером
-            }
-            auto center = toScreen(ccp(rect.getMidX(), rect.getMidY()));
-            if (center.x < -80 || center.x > size.width + 80 || center.y < -80 || center.y > size.height + 80) continue;
+            bool solid = type == GameObjectType::Solid || type == GameObjectType::Slope ||
+                         type == GameObjectType::Breakable;
+            bool hazard = type == GameObjectType::Hazard || type == GameObjectType::AnimatedHazard;
+            maxX = std::max(maxX, obj->getPositionX());
 
-            ccColor4F color = ccc4f(0.2f, 0.9f, 1.f, 1.f);      // порталы, орбы, пады
-            if (type == GameObjectType::Solid || type == GameObjectType::Slope ||
-                type == GameObjectType::Breakable) color = ccc4f(0.65f, 0.3f, 1.f, 1.f);
-            if (type == GameObjectType::Hazard || type == GameObjectType::AnimatedHazard)
-                color = ccc4f(1.f, 0.25f, 0.35f, 1.f);
-
-            if (obj->m_objectRadius > 0.f) {
-                float r = obj->m_objectRadius * obj->getScale() * m_zoom;
-                for (int i = 0; i < 16; i++) {
-                    float a = i * 0.3927f, b = (i + 1) * 0.3927f;
-                    line(center + ccp(std::cos(a) * r, std::sin(a) * r),
-                         center + ccp(std::cos(b) * r, std::sin(b) * r), color);
-                }
-            } else {
-                rectLines(toScreen(rect.origin),
-                          toScreen(ccp(rect.origin.x + rect.size.width, rect.origin.y + rect.size.height)), color);
+            if (auto frame = obj->displayFrame()) {
+                auto sprite = CCSprite::createWithSpriteFrame(frame);
+                sprite->setPosition(obj->getPosition());
+                sprite->setRotation(obj->getRotation());
+                sprite->setScaleX(obj->getScaleX());
+                sprite->setScaleY(obj->getScaleY());
+                sprite->setFlipX(obj->isFlipX());
+                sprite->setFlipY(obj->isFlipY());
+                sprite->setColor(solid ? ccc3(170, 120, 255) : hazard ? ccc3(255, 110, 130) : ccc3(255, 255, 255));
+                m_world->addChild(sprite, 1);
+                m_sprites[obj] = sprite;
             }
+            auto color = solid ? ccc4f(0.65f, 0.35f, 1, 0.8f) : hazard ? ccc4f(1, 0.3f, 0.4f, 0.9f)
+                                                                       : ccc4f(0.2f, 0.9f, 1, 0.7f);
+            if (obj->m_objectRadius > 0.f) circle(m_boxes, obj->getPosition(), obj->m_objectRadius * obj->getScale(), color, 0.4f);
+            else if (obj->m_groupCount <= 0) rect(m_boxes, obj->getObjectRect(), color, 0.4f);
         }
+        for (float x = 0; x < maxX + 600; x += 90)
+            m_boxes->drawSegment({x, 90}, {x, 900}, 0.25f, ccc4f(1, 1, 1, 0.05f));
+        m_boxes->drawSegment({-300, 90}, {maxX + 600, 90}, 1.f, ccc4f(0.5f, 0.4f, 1, 1));
+    }
 
-        // траектории: жёлтая (и оранжевая для второго), толстая там, где зажато
+    static void rect(CCDrawNode* node, CCRect r, ccColor4F c, float w) {
+        CCPoint a = r.origin, b = ccp(r.getMaxX(), r.getMinY()), d = ccp(r.getMaxX(), r.getMaxY()),
+                e = ccp(r.getMinX(), r.getMaxY());
+        node->drawSegment(a, b, w, c);
+        node->drawSegment(b, d, w, c);
+        node->drawSegment(d, e, w, c);
+        node->drawSegment(e, a, w, c);
+    }
+
+    static void circle(CCDrawNode* node, CCPoint at, float r, ccColor4F c, float w) {
+        for (int i = 0; i < 16; i++) {
+            float a = i * 0.3927f, b = (i + 1) * 0.3927f;
+            node->drawSegment(at + ccp(std::cos(a) * r, std::sin(a) * r),
+                              at + ccp(std::cos(b) * r, std::sin(b) * r), w, c);
+        }
+    }
+
+    void camera() {
+        auto size = CCDirector::get()->getWinSize();
+        m_world->setScale(m_zoom);
+        m_world->setPosition(ccp(size.width / 2, size.height / 2) - ccp(m_cam.x * m_zoom, m_cam.y * m_zoom));
+    }
+
+    CCPoint toScreen(CCPoint w) {
+        return m_world->getPosition() + ccp(w.x * m_zoom, w.y * m_zoom);
+    }
+
+    CCPoint toWorld(CCPoint s) {
+        auto d = s - m_world->getPosition();
+        return ccp(d.x / m_zoom, d.y / m_zoom);
+    }
+
+    CCPoint pointAt(int tick, int p) {
+        if (M.path.empty()) return ccp(-1000, -1000);
+        return M.path[std::clamp(tick, 0, static_cast<int>(M.path.size()) - 1)].p[p];
+    }
+
+    int nearTick(CCPoint screen, float& distance) {
+        int best = -1;
+        distance = 1e9f;
+        for (int i = 0; i < static_cast<int>(M.path.size()); i++) {
+            float d = ccpDistance(screen, toScreen(M.path[i].p[m_player]));
+            if (d < distance) { distance = d; best = i; }
+        }
+        return best;
+    }
+
+    void redraw() {
+        m_draw->clear();
+        camera();
+        float w = 1.f / m_zoom;
         bool two = m_pl->m_level->m_twoPlayerMode;
         for (int i = 2; i < static_cast<int>(M.path.size()); i += 2) {
             for (int p = 0; p < 2; p++) {
                 if (p == 1 && !M.path[i].dual) continue;
-                auto a = toScreen(M.path[i - 2].p[p]), b = toScreen(M.path[i].p[p]);
-                if (ccpDistance(a, b) > 150) continue;          // телепорт
-                bool pressed = M.inputs[i] & (1 << (two ? p : 0));
-                line(a, b, p == 0 ? ccc4f(1, 1, 0, 1) : ccc4f(1, 0.6f, 0, 1), pressed ? 1.6f : 0.6f);
+                auto a = M.path[i - 2].p[p], b = M.path[i].p[p];
+                if (ccpDistance(a, b) > 120) continue;
+                bool pressed = heldAt(two ? p : 0, i);
+                auto color = p ? ccc4f(1, 0.55f, 0.1f, 1) : ccc4f(1, 0.95f, 0.2f, 1);
+                if (pressed) m_draw->drawSegment(a, b, 4.f * w, ccc4f(1, 0.8f, 0, 0.25f));
+                m_draw->drawSegment(a, b, (pressed ? 1.5f : 0.8f) * w, color);
             }
-        }
-
-        if (M.died && !M.simulating) {                          // крестик на месте смерти
-            auto c = toScreen(M.deathPos);
-            auto red = ccc4f(1, 0.2f, 0.2f, 1);
-            line(c + ccp(-7, -7), c + ccp(7, 7), red, 1.5f);
-            line(c + ccp(-7, 7), c + ccp(7, -7), red, 1.5f);
-        }
-
-        for (int i = 0; i < static_cast<int>(M.macro.presses.size()); i++) {
-            auto& press = M.macro.presses[i];
-            float r = i == m_selected ? 6.f : 3.5f;
-            handle(pointAt(press.start, press.player), r, ccc4f(1, 1, 1, 1));
-            handle(pointAt(press.end, press.player), r, ccc4f(0.2f, 1, 0.3f, 1));
         }
         for (int p = 0; p < 2; p++) {
-            auto& route = M.macro.route[p];
-            for (int i = 0; i < static_cast<int>(route.size()); i++) {
-                bool bad = M.bad[p].count(i) > 0;
-                if (i + 1 < static_cast<int>(route.size()))
-                    line(toScreen(route[i]), toScreen(route[i + 1]),
-                        bad ? ccc4f(1, 0, 0, 1) : ccc4f(1, 1, 1, 0.8f), bad ? 1.2f : 0.5f);
-                handle(toScreen(route[i]), p == m_player && i == m_point ? 5.f : 2.5f, ccc4f(1, 1, 1, 1));
+            for (int i = 0; i < static_cast<int>(M.macro.t[p].size()); i++) {
+                CCPoint at = pointAt(M.macro.t[p][i], p);
+                if (i == m_drag && p == m_player)        // превью: едет по направлению полёта
+                    at = m_base + ccp(m_vel.x * (m_to - m_from), m_vel.y * (m_to - m_from));
+                bool selected = i == m_sel && p == m_player;
+                m_draw->drawDot(at, (selected ? 6.f : 4.f) * w, i % 2 ? ccc4f(0.2f, 1, 0.45f, 1) : ccc4f(1, 1, 1, 1));
+                if (selected) circle(m_draw, at, 10.f * w, ccc4f(1, 1, 1, 1), 0.7f * w);
             }
         }
-        if (m_scrub >= 0 && m_scrub < static_cast<int>(M.path.size())) {   // хитбокс игрока
+        if (m_scrub >= 0 && m_scrub < static_cast<int>(M.path.size())) {
             auto& s = M.path[m_scrub];
-            for (int p = 0; p < (s.dual ? 2 : 1); p++)
-                rectLines(toScreen(s.hit[p].origin),
-                    toScreen(ccp(s.hit[p].getMaxX(), s.hit[p].getMaxY())), ccc4f(1, 1, 1, 1));
+            for (int p = 0; p < (s.dual ? 2 : 1); p++) rect(m_draw, s.hit[p], ccc4f(1, 1, 1, 1), 0.8f * w);
         }
+        if (M.died && !M.simulating) {
+            auto red = ccc4f(1, 0.15f, 0.2f, 1);
+            if (M.killer) {                          // то, обо что разбился
+                CCRect hit = M.killer->getObjectRect();
+                for (auto& mover : M.movers)
+                    if (mover.obj == M.killer) hit = rectAt(mover, M.deathTick);
+                rect(m_draw, hit, red, 1.5f * w);
+            }
+            m_draw->drawSegment(M.deathPos + ccp(-10 * w, -10 * w), M.deathPos + ccp(10 * w, 10 * w), 2.f * w, red);
+            m_draw->drawSegment(M.deathPos + ccp(-10 * w, 10 * w), M.deathPos + ccp(10 * w, -10 * w), 2.f * w, red);
+        }
+        status();
+    }
 
-        std::string status = M.probe >= 0 ? fmt::format("testing {}/25", M.probe + 1) :
-            M.simulating ? std::string("calculating...") :
-            M.probeText.size() ? M.probeText : std::string(M.died ? "dies at X" : M.won ? "COMPLETE" : "");
-        auto text = fmt::format("P{}  {}  {}", m_player + 1,
-            m_lineMode ? "LINE: click to add / drag points" : "click path = press", status);
-        m_info->setString(text.c_str());
+    void status() {
+        std::string text = M.probe >= 0 ? fmt::format("testing {}/25", M.probe + 1)
+            : M.simulating ? std::string("calculating...")
+            : !M.probeText.empty() ? M.probeText
+            : M.won ? std::string("COMPLETE") : M.died ? std::string("dies at X") : std::string();
+        if (text.empty()) text = "click = point | drag point = timing | drag = camera";
+        m_status->setString(text.c_str());
+        m_status->setColor(M.won ? ccc3(90, 255, 130) : M.died && !M.simulating ? ccc3(255, 110, 120) : ccc3(255, 255, 255));
+    }
+
+    // анимация move / toggle объектов: тот, кто убил, красный, остальные полупрозрачные
+    void update(float dt) override {
+        if (M.simulating) return status();
+        m_time += dt;
+        float distance = 1e9f;
+        int scrub = m_drag < 0 ? nearTick(geode::cocos::getMousePos(), distance) : -1;
+        if (distance > 20) scrub = -1;
+        if (scrub != m_scrub) {
+            m_scrub = scrub;
+            redraw();
+        }
+        for (auto& mover : M.movers) {
+            auto found = m_sprites.find(mover.obj);
+            if (found == m_sprites.end() || mover.keys.size() < 2) continue;
+            int a = mover.keys[1].first - 4, b = mover.keys.back().first + 30;
+            int tick = m_scrub >= 0 ? m_scrub : a + static_cast<int>((b - a) * std::fmod(m_time, 2.f) / 2.f);
+            auto base = mover.keys.front().second, now = rectAt(mover, tick);
+            auto sprite = found->second;
+            sprite->setVisible(now.size.width > 0);
+            if (now.size.width > 0 && base.size.width > 0)
+                sprite->setPosition(mover.obj->getPosition() +
+                    ccp(now.getMidX() - base.getMidX(), now.getMidY() - base.getMidY()));
+            sprite->setOpacity(mover.obj == M.killer ? 255 : 130);
+        }
+    }
+
+    void registerWithTouchDispatcher() override {
+        CCDirector::get()->getTouchDispatcher()->addTargetedDelegate(this, -500, true);
     }
 
     bool ccTouchBegan(CCTouch* touch, CCEvent*) override {
@@ -357,26 +353,16 @@ public:
         m_moved = false;
         m_drag = -1;
         if (M.simulating) return true;
-        if (m_lineMode) {
-            auto& route = M.macro.route[m_player];
-            m_point = -1;
-            for (int i = 0; i < static_cast<int>(route.size()); i++) {
-                if (ccpDistance(m_down, toScreen(route[i])) >= 9) continue;
-                M.undo.push_back(M.macro);
-                m_drag = m_point = i;
-                break;
-            }
-        } else {
-            for (int i = 0; i < static_cast<int>(M.macro.presses.size()); i++) {
-                auto& press = M.macro.presses[i];
-                bool end = ccpDistance(m_down, pointAt(press.end, press.player)) < 9;
-                if (end || ccpDistance(m_down, pointAt(press.start, press.player)) < 9) {
-                    M.undo.push_back(M.macro);
-                    m_drag = m_selected = i;
-                    m_dragEnd = end;
-                    break;
-                }
-            }
+        auto& t = M.macro.t[m_player];
+        for (int i = 0; i < static_cast<int>(t.size()); i++) {
+            if (ccpDistance(m_down, toScreen(pointAt(t[i], m_player))) > 10) continue;
+            m_drag = m_sel = i;
+            m_from = m_to = t[i];
+            m_base = pointAt(t[i], m_player);
+            auto before = pointAt(t[i] - 3, m_player);
+            m_vel = ccp((m_base.x - before.x) / 3, (m_base.y - before.y) / 3);
+            if (m_vel.x * m_vel.x + m_vel.y * m_vel.y < 0.2f) m_vel = ccp(1.3f, 0);
+            break;
         }
         redraw();
         return true;
@@ -385,156 +371,184 @@ public:
     void ccTouchMoved(CCTouch* touch, CCEvent*) override {
         auto at = touch->getLocation();
         if (ccpDistance(at, m_down) > 4) m_moved = true;
-        if (m_drag >= 0 && m_lineMode) {
-            M.macro.route[m_player][m_drag] = toWorld(at);
-        } else if (m_drag >= 0 && !M.path.empty()) {
-            auto& press = M.macro.presses[m_drag];
-            float distance;
-            int tick = nearestTick(at, press.player, distance);
-            // правее конца траектории: считаем по горизонтали
-            auto tail = toScreen(M.path.back().p[press.player]);
-            if (m_dragEnd && at.x > tail.x)
-                tick = static_cast<int>(M.path.size()) + static_cast<int>((at.x - tail.x) / m_zoom / 1.3f);
-            if (m_dragEnd) press.end = std::max(tick, press.start + 2);
-            else press.start = std::min(tick, press.end - 2);
+        if (m_drag >= 0) {
+            // вверх-вниз и вбок: проекция на направление полёта
+            auto d = toWorld(at) - toWorld(m_down);
+            auto& t = M.macro.t[m_player];
+            int lo = m_drag ? t[m_drag - 1] + 1 : 1;
+            int hi = m_drag + 1 < static_cast<int>(t.size()) ? t[m_drag + 1] - 1 : 1000000;
+            int tick = m_from + static_cast<int>((d.x * m_vel.x + d.y * m_vel.y) / (m_vel.x * m_vel.x + m_vel.y * m_vel.y));
+            m_to = std::clamp(tick, lo, std::max(lo, hi));
+            redraw();
         } else if (m_moved) {
             m_cam = m_cam - ccp((at.x - m_last.x) / m_zoom, (at.y - m_last.y) / m_zoom);
+            camera();
         }
         m_last = at;
-        redraw();
     }
 
-    void sortRoute() {
-        auto& route = M.macro.route[m_player];
-        std::sort(route.begin(), route.end(), [](CCPoint const& a, CCPoint const& b) { return a.x < b.x; });
+    void remember() {
+        M.undo.push_back(M.macro);
+        M.redo.clear();
     }
 
-    void changed() {
+    void resim() {
         M.probeText.clear();
         m_scrub = -1;
+        saveMacro(m_pl);
         startSim(m_pl);
+    }
+
+    void addPoint(CCPoint screen) {
+        if (M.path.empty()) return;
+        float distance;
+        int tick = nearTick(screen, distance);
+        if (distance > 20) {                         // мимо линии: берём момент по горизонтали
+            float x = toWorld(screen).x;
+            auto it = std::lower_bound(M.path.begin(), M.path.end(), x,
+                [this](Sample const& s, float v) { return s.p[m_player].x < v; });
+            tick = static_cast<int>(it - M.path.begin());
+            if (it == M.path.end()) tick += static_cast<int>((x - M.path.back().p[m_player].x) / 1.3f);
+        }
+        tick = std::max(1, tick);
+        bool fly = M.path[std::min(tick, static_cast<int>(M.path.size()) - 1)].fly[m_player];
+        auto& t = M.macro.t[m_player];
+        remember();
+        bool last = t.empty() || tick > t.back();
+        t.push_back(tick);
+        // волна и корабль в конце: одна точка-поворот; иначе нажатие с отпусканием
+        if (!(fly && last)) t.push_back(tick + (fly ? 12 : 24));
+        std::sort(t.begin(), t.end());
+        m_sel = static_cast<int>(std::find(t.begin(), t.end(), tick) - t.begin());
+        resim();
     }
 
     void ccTouchEnded(CCTouch* touch, CCEvent*) override {
         if (M.simulating) return;
-        auto at = touch->getLocation();
         if (m_drag >= 0) {
+            int i = m_drag;
             m_drag = -1;
-            if (m_lineMode) sortRoute();
-            changed();
-        } else if (!m_moved && m_lineMode) {           // новая точка продолжает линию
-            M.undo.push_back(M.macro);
-            M.macro.route[m_player].push_back(toWorld(at));
-            sortRoute();
-            changed();
-        } else if (!m_moved) {
-            float distance;
-            int tick = nearestTick(at, m_player, distance);
-            m_selected = -1;
-            if (tick >= 0 && distance < 14) {
-                M.undo.push_back(M.macro);
-                M.macro.presses.push_back({tick, tick + 24, m_player});
-                m_selected = static_cast<int>(M.macro.presses.size()) - 1;
-                changed();
-            }
+            if (m_to == m_from) return redraw();
+            remember();
+            M.macro.t[m_player][i] = m_to;
+            return resim();
         }
-        redraw();
+        if (!m_moved) addPoint(touch->getLocation());
     }
 
     void onButton(CCObject* sender) {
         int id = static_cast<CCNode*>(sender)->getTag();
-        if (M.simulating && id >= 2 && id != 9) return;
-        auto& presses = M.macro.presses;
-        bool valid = m_selected >= 0 && m_selected < static_cast<int>(presses.size());
-        bool edit = false;
-        if (id == 0) m_zoom *= 1.3f;
-        if (id == 1) m_zoom /= 1.3f;
-        if (id == 2 && !M.undo.empty()) {
-            M.macro = M.undo.back();
-            M.undo.pop_back();
-            m_selected = -1;
-            edit = true;
+        if (id == 9) return leave(false);
+        if (id == 7 || id == 8) { m_zoom = std::clamp(m_zoom * (id == 8 ? 1.3f : 0.77f), 0.25f, 5.f); return redraw(); }
+        if (id == 5) return m_boxes->setVisible(!m_boxes->isVisible());
+        if (M.simulating) return;
+        auto& t = M.macro.t[m_player];
+        bool valid = m_sel >= 0 && m_sel < static_cast<int>(t.size());
+        if (id == 0) return leave(true);
+        if ((id == 1 && !M.undo.empty()) || (id == 2 && !M.redo.empty())) {
+            auto& from = id == 1 ? M.undo : M.redo;
+            auto& to = id == 1 ? M.redo : M.undo;
+            to.push_back(M.macro);
+            M.macro = from.back();
+            from.pop_back();
+            m_sel = -1;
+            return resim();
         }
-        auto& route = M.macro.route[m_player];
-        if (id == 3 && m_lineMode && !route.empty()) {
-            M.undo.push_back(M.macro);
-            bool picked = m_point >= 0 && m_point < static_cast<int>(route.size());
-            route.erase(picked ? route.begin() + m_point : route.end() - 1);
-            m_point = -1;
-            edit = true;
-        } else if (id == 3 && !m_lineMode && valid) {
-            M.undo.push_back(M.macro);
-            presses.erase(presses.begin() + m_selected);
-            m_selected = -1;
-            edit = true;
+        if (id == 3 && valid) {                     // убираем пару, чтобы дальше ничего не перевернулось
+            remember();
+            t.erase(t.begin() + m_sel, t.begin() + std::min<int>(m_sel + 2, t.size()));
+            m_sel = -1;
+            return resim();
         }
-        if (id == 4 && valid) {             // отпустить и сразу нажать снова
-            M.undo.push_back(M.macro);
-            Press old = presses[m_selected];
-            presses.push_back({old.end + 3, old.end + 3 + (old.end - old.start), old.player});
-            m_selected = static_cast<int>(presses.size()) - 1;
-            edit = true;
-        }
-        if (id == 5) {
-            m_lineMode = !m_lineMode;
-            m_point = -1;
-        }
-        if (id == 6) m_player = 1 - m_player;
-        if (id == 7 && valid) {             // насколько точным должен быть клик
-            M.probe = 0;
-            M.probeIndex = m_selected;
-            M.probeBase = presses[m_selected];
-            M.probeAlive.clear();
-            presses[m_selected].start = std::max(1, M.probeBase.start - 12);
-            presses[m_selected].end = std::max(presses[m_selected].start + 2, M.probeBase.end - 12);
-            m_scrub = -1;
+        if (id == 4 && valid) {
+            M.probeBase = M.macro;
+            M.probeAt = m_sel;
+            M.probePlayer = m_player;
+            M.probe = M.probeOk = M.probeRun = 0;
+            probeApply();
             startSim(m_pl);
         }
-        if (id == 8) return close(true);
-        if (id == 9) return close(false);
-        if (edit) changed();
+        if (id == 6 && M.died) m_cam = M.deathPos;
+        if (id == 10) { m_player = 1 - m_player; m_sel = -1; }
         redraw();
     }
 
-    void close(bool play) {
-        if (M.probe >= 0 && M.probeIndex < static_cast<int>(M.macro.presses.size())) {
-            M.macro.presses[M.probeIndex] = M.probeBase;
-            M.probe = -1;
-            play = false;
-        }
+    void leave(bool play) {
+        if (M.probe >= 0) { M.macro = M.probeBase; M.probe = -1; }
         saveMacro(m_pl);
         M.editing = M.simulating = false;
-        M.editor = nullptr;
-        M.playing = play;
-        m_pl->resetLevelFromStart();
-        if (!play) PlatformToolbox::hideCursor();
+        M.ui = nullptr;
+        M.movers.clear();
+        auto pl = m_pl;
+        bool toEditor = !play && M.fromEditor;
         this->removeFromParentAndCleanup(true);
+        if (toEditor) {
+            FMODAudioEngine::sharedEngine()->stopAllMusic(false);
+            CCDirector::get()->replaceScene(LevelEditorLayer::scene(pl->m_level, false));
+            return;
+        }
+        M.died = M.won = false;       // из-за этого Play раньше иногда не нажимал
+        M.playing = play;
+        PlatformToolbox::hideCursor();
+        pl->resetLevelFromStart();
     }
 
-    void keyBackClicked() override {
-        close(false);
-    }
+    void keyBackClicked() override { leave(false); }
 };
 
-class $modify(EditorGame, GJBaseGameLayer) {
+static void openStudio(PlayLayer* pl) {
+    loadMacro(pl);
+    M.playing = false;
+    M.editing = M.used = true;
+    M.probe = -1;
+    FMODAudioEngine::sharedEngine()->stopAllMusic(false);
+    pl->resetLevelFromStart();
+    M.ui = Studio::create(pl);
+    CCDirector::get()->getRunningScene()->addChild(M.ui, 1000);
+    PlatformToolbox::showCursor();
+    M.ui->m_cam = pl->m_player1->getPosition() + ccp(150, 60);
+    startSim(pl);
+    M.ui->redraw();
+}
+
+class $modify(StudioGame, GJBaseGameLayer) {
     void update(float dt) {
-        if (!M.editing || M.stepping || !isPlay(this))
-            return GJBaseGameLayer::update(dt);
-        if (!M.simulating) return;                  // пока редактируешь, игра стоит
+        if (M.openIn > 0 && isPlay(this)) {
+            GJBaseGameLayer::update(dt);
+            if (--M.openIn == 0) openStudio(PlayLayer::get());
+            return;
+        }
+        if (!M.editing || M.stepping || !isPlay(this)) return GJBaseGameLayer::update(dt);
+        if (!M.simulating) return;                       // в редакторе игра стоит
 
         auto pl = PlayLayer::get();
         auto start = std::chrono::steady_clock::now();
         M.stepping = true;
-        while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(30)) {
+        while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(40)) {
             GJBaseGameLayer::update(1.f / 240.f);
-            if (M.died || M.won || pl->m_levelEndAnimationStarted || tickOf(pl) > 100000) {
-                if (pl->m_levelEndAnimationStarted) M.won = true;
-                finishSim(pl);
-                break;
+            if (!(M.died || M.won || pl->m_levelEndAnimationStarted || tickOf(pl) > 100000)) continue;
+            if (pl->m_levelEndAnimationStarted) M.won = true;
+            M.simulating = false;
+            if (M.probe >= 0) {
+                bool alive = !M.died || M.deathTick >= M.probeBase.t[M.probePlayer][M.probeAt] + 200;
+                M.probeRun = alive ? M.probeRun + 1 : 0;
+                M.probeOk = std::max(M.probeOk, M.probeRun);
+                if (++M.probe < 25) probeApply();
+                else {
+                    M.macro = M.probeBase;
+                    M.probe = -1;
+                    M.probeText = M.probeOk ? fmt::format("window: {} ticks = {:.1f} ms", M.probeOk, M.probeOk * 1000.f / 240.f)
+                                            : std::string("window: NONE (impossible)");
+                }
+                startSim(pl);
+                // после проверки нужен ещё один обычный прогон, он идёт следующим кадром
+            } else {
+                pl->resetLevelFromStart();
             }
+            break;
         }
         M.stepping = false;
-        if (M.editor) M.editor->redraw();
+        if (M.ui && !M.simulating) M.ui->redraw();
     }
 
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
@@ -543,47 +557,25 @@ class $modify(EditorGame, GJBaseGameLayer) {
 
         auto pl = PlayLayer::get();
         int tick = tickOf(this);
-        int mask = 0;
-        if (M.playing) {
-            if (tick < static_cast<int>(M.inputs.size())) mask = M.inputs[tick];
-        } else {
-            bool two = pl->m_level->m_twoPlayerMode;
-            for (auto& p : M.macro.presses)
-                if (tick >= p.start && tick < p.end) mask |= 1 << (two ? p.player : 0);
+        bool two = pl->m_level->m_twoPlayerMode;
+        int mask = heldAt(0, tick) | (two && heldAt(1, tick) ? 2 : 0);
 
-            PlayerObject* players[] = {pl->m_player1, pl->m_player2};
-            for (int p = 0; p < 2; p++) {
-                auto& route = M.macro.route[p];
-                float x = players[p]->getPositionX(), y = players[p]->getPositionY();
-                for (int i = 0; i + 1 < static_cast<int>(route.size()); i++) {
-                    auto a = route[i], b = route[i + 1];
-                    if (x < a.x || x >= b.x) continue;
-                    float target = a.y + (b.y - a.y) * (x - a.x) / std::max(1.f, b.x - a.x);
-                    bool want = y + (y - M.lastY[p]) * 8.f < target;   // скоро окажемся ниже линии
-                    if (players[p]->m_isUpsideDown) want = !want;
-                    int bit = two ? p : 0;
-                    mask = want ? (mask | (1 << bit)) : (mask & ~(1 << bit));
-                    if (std::abs(y - target) > 12.f && x - a.x > 30.f) M.bad[p].insert(i);
-                    break;
-                }
-            }
-            for (int i = 0; i < 2; i++) M.lastY[i] = players[i]->getPositionY();
-
+        if (M.simulating) {
+            PlayerObject* a = pl->m_player1;
+            PlayerObject* b = pl->m_player2;
             if (tick >= static_cast<int>(M.path.size())) {
-                Sample now = {{players[0]->getPosition(), players[1]->getPosition()},
-                              {players[0]->getObjectRect(), players[1]->getObjectRect()},
-                              pl->m_gameState.m_isDualMode};
+                auto flies = [](PlayerObject* p) { return p->m_isDart || p->m_isShip || p->m_isSwing; };
+                Sample now = {{a->getPosition(), b->getPosition()}, {a->getObjectRect(), b->getObjectRect()},
+                              pl->m_gameState.m_isDualMode, {flies(a), flies(b)}};
                 M.path.resize(tick + 1, now);
-                M.inputs.resize(tick + 1, static_cast<uint8_t>(mask));
             }
             if (tick % 4 == 0) {
                 for (auto& mover : M.movers) {
-                    auto rect = rectNow(mover.obj);
-                    if (!rect.equals(mover.keys.back().second)) mover.keys.push_back({tick, rect});
+                    auto r = rectNow(mover.obj);
+                    if (!r.equals(mover.keys.back().second)) mover.keys.push_back({tick, r});
                 }
             }
         }
-
         for (int i = 0; i < 2; i++) {
             if (!((mask ^ M.held) & (1 << i))) continue;
             M.injecting = true;
@@ -599,18 +591,22 @@ class $modify(EditorGame, GJBaseGameLayer) {
     }
 };
 
-class $modify(EditorPlay, PlayLayer) {
+class $modify(StudioPlay, PlayLayer) {
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         M.editing = M.simulating = M.playing = M.used = false;
-        M.probe = -1;
-        M.editor = nullptr;
+        M.ui = nullptr;
         return PlayLayer::init(level, dontCreateObjects);
     }
 
     void resetLevel() {
+        if (M.used) {                       // отменяем отложенный экран завершения
+            this->stopAllActions();
+            m_player1->stopAllActions();
+            m_player2->stopAllActions();
+        }
         PlayLayer::resetLevel();
         M.held = 0;
-        if (M.used) m_isTestMode = true;            // прохождение не засчитывается
+        if (M.used) m_isTestMode = true;    // прохождение не засчитывается
         if (M.editing || M.playing) {
             m_player1->releaseAllButtons();
             m_player2->releaseAllButtons();
@@ -625,6 +621,7 @@ class $modify(EditorPlay, PlayLayer) {
                 M.died = true;
                 M.deathTick = tickOf(this);
                 M.deathPos = player->getPosition();
+                M.killer = object;
             }
             return;
         }
@@ -637,56 +634,38 @@ class $modify(EditorPlay, PlayLayer) {
             M.won = true;
             return;
         }
+        if (M.used && this->getCurrentPercent() < 90.f) return;    // хвост от расчёта
         M.playing = false;
-        if (M.used) m_isTestMode = true;
         PlayLayer::levelComplete();
-    }
-
-    void pauseGame(bool unfocused) {
-        if (M.editing) return;
-        PlayLayer::pauseGame(unfocused);
     }
 
     void onQuit() {
         M.editing = M.simulating = M.playing = false;
-        M.editor = nullptr;
+        M.ui = nullptr;
         M.movers.clear();
-        M.moverOf.clear();
         PlayLayer::onQuit();
     }
 };
 
-class $modify(EditorPause, PauseLayer) {
-    void customSetup() {
-        PauseLayer::customSetup();
-        if (!PlayLayer::get()) return;
+class $modify(StudioButton, EditorUI) {
+    bool init(LevelEditorLayer* editor) {
+        if (!EditorUI::init(editor)) return false;
+        auto size = CCDirector::get()->getWinSize();
         auto menu = CCMenu::create();
-        menu->setPosition({70.f, CCDirector::get()->getWinSize().height / 2});
-        auto sprite = ButtonSprite::create("Macro Studio");
+        menu->setPosition({size.width / 2, size.height - 50});
+        auto sprite = ButtonSprite::create("MACRO STUDIO", "goldFont.fnt", "GJ_button_01.png", 0.7f);
         sprite->setScale(0.55f);
-        menu->addChild(CCMenuItemSpriteExtra::create(sprite, this, menu_selector(EditorPause::onMacroEditor)));
+        menu->addChild(CCMenuItemSpriteExtra::create(sprite, this, menu_selector(StudioButton::onStudio)));
         this->addChild(menu, 100);
+        return true;
     }
 
-    void onMacroEditor(CCObject*) {
-        auto pl = PlayLayer::get();
-        if (pl->m_level->m_levelType != GJLevelType::Editor ||
-            pl->m_isPracticeMode || pl->m_isPlatformer) {
-            FLAlertLayer::create("Macro Studio",
-                "Only your own editor levels, normal mode, not platformer.", "OK")->show();
-            return;
-        }
-        this->onResume(nullptr);
-        loadMacro(pl);
-        M.playing = false;
-        M.editing = M.used = true;
-        M.editor = MacroEditor::create(pl);
-        CCDirector::get()->getRunningScene()->addChild(M.editor, 1000);
-        PlatformToolbox::showCursor();
-        FMODAudioEngine::sharedEngine()->stopAllMusic(false);
-        pl->resetLevelFromStart();
-        M.editor->m_cam = pl->m_player1->getPosition() + ccp(150, 60);
-        startSim(pl);
-        M.editor->redraw();
+    void onStudio(CCObject*) {
+        auto editor = LevelEditorLayer::get();
+        if (!editor) return;
+        EditorPauseLayer::create(editor)->saveLevel();
+        M.fromEditor = true;
+        M.openIn = 10;
+        CCDirector::get()->replaceScene(PlayLayer::scene(editor->m_level, false));
     }
 };
